@@ -43,9 +43,13 @@ export type Relation = {
   select?: string;
   label: (r: Row) => string;
   order?: string;
+  /** Optional key to isolate cached results when a custom filter is used. */
+  cacheKey?: string;
   /** Names of other fields this list depends on; it reloads and clears when they change. */
   deps?: string[];
   filter?: (q: Q, values: Row, me: ActiveMe) => Q;
+  /** Optional client-side filter applied to fetched rows (useful when filtering across joined fields). */
+  clientFilter?: (rows: Row[], values: Row, me: ActiveMe) => Row[];
 };
 
 export type Field = {
@@ -155,14 +159,15 @@ export function RelationSelect({ relation, value, onChange, values, placeholder,
   const [open, setOpen] = useState(false);
   const deps = (relation.deps ?? []).map((d) => values[d] ?? "");
   const options = useQuery({
-    queryKey: ["relation", relation.table, relation.select ?? "*", relation.order ?? "", ...deps],
+    queryKey: ["relation", relation.table, relation.select ?? "*", relation.order ?? "", relation.cacheKey ?? (relation.filter ? "filtered" : "all"), me.userId, ...deps],
     queryFn: async () => {
       let q: Q = db.from(relation.table).select(relation.select ?? "*").limit(500);
       if (relation.filter) q = relation.filter(q, values, me);
       if (relation.order) q = q.order(relation.order);
       const { data, error } = await q;
       if (error) throw error;
-      return (data as Row[]).map((r) => ({ value: String(r.id), label: relation.label(r) }));
+      const rows = relation.clientFilter ? relation.clientFilter(data as Row[], values, me) : (data as Row[]);
+      return rows.map((r) => ({ value: String(r.id), label: relation.label(r) }));
     },
   });
   const current = options.data?.find((o) => o.value === value);

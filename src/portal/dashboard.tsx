@@ -20,9 +20,9 @@ async function count(table: string, filter?: (q: any) => any) {
   return n ?? 0;
 }
 
-const SeeAll = ({ page, label = "View all" }: { page: string; label?: string }) => {
+const SeeAll = ({ page, label = "View all", tab }: { page: string; label?: string; tab?: string }) => {
   const me = useMe();
-  return <Button variant="link" size="sm" asChild className="h-auto p-0"><Link to="/$portal/$page" params={{ portal: me.role, page }}>{label} <ArrowRight className="size-3.5" /></Link></Button>;
+  return <Button variant="link" size="sm" asChild className="h-auto p-0"><Link to="/$portal/$page" params={{ portal: me.role, page }} {...(tab ? { search: { tab } } : {})}>{label} <ArrowRight className="size-3.5" /></Link></Button>;
 };
 
 export function DashboardPage() {
@@ -98,12 +98,12 @@ function AdminDashboard() {
     </div>
     <div className="mt-5 grid gap-4 lg:grid-cols-3">
       <Panel title="Pending approvals" action={<SeeAll page="leave" />}>
-        {loading ? <ListSkeleton rows={3} /> : !d?.leave.length ? <EmptyState title="Nothing waiting" text="Leave requests waiting for approval appear here." /> : <ul className="space-y-3">{d.leave.map((r) => <li key={r.id}><p className="text-sm font-medium">{r.profiles?.full_name}</p><p className="text-xs text-muted-foreground">{fmtDate(r.from_date)}–{fmtDate(r.to_date)}</p><p className="truncate text-xs text-muted-foreground">{r.reason}</p></li>)}</ul>}
+        {loading ? <ListSkeleton rows={3} /> : !d?.leave.length ? <EmptyState title="Nothing waiting" text="Leave requests waiting for approval appear here." /> : <ul className="space-y-3">{d.leave.map((r: Row) => <li key={r.id}><p className="text-sm font-medium">{r.profiles?.full_name}</p><p className="text-xs text-muted-foreground">{fmtDate(r.from_date)}–{fmtDate(r.to_date)}</p><p className="truncate text-xs text-muted-foreground">{r.reason}</p></li>)}</ul>}
       </Panel>
       <UpcomingExams rows={d?.exams} loading={loading} />
       <Announcements rows={d?.notices} loading={loading} />
     </div>
-    <Panel title="Recent activity" className="mt-5" action={<SeeAll page="reports" label="Open reports" />}>
+    <Panel title="Recent activity" className="mt-5" action={<SeeAll page="reports" tab="audit" label="Open audit log" />}>
       {!d?.audit.length ? <EmptyState title="No activity yet" text="Student changes, attendance edits, results, payments and leave decisions are recorded here." /> : <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">{d.audit.map((a) => <li key={a.id} className="flex items-center gap-3"><span className="size-2 rounded-full bg-primary" /><div className="min-w-0"><p className="truncate text-sm capitalize">{a.entity.replace(/_/g, " ")} {a.action}</p><p className="text-[11px] text-muted-foreground">{fmtDate(a.created_at)}</p></div></li>)}</ul>}
     </Panel>
   </div>;
@@ -129,7 +129,8 @@ function StudentDashboard() {
       const pct = attendancePercent((att.data ?? []).reduce((x, r) => x + r.present_classes, 0), (att.data ?? []).reduce((x, r) => x + r.total_classes, 0));
       const submitted = new Set((submissions.data ?? []).map((r) => r.assignment_id));
       const pending = (assignments.data ?? []).filter((a) => !submitted.has(a.id));
-      const average = results.data?.length ? Math.round(results.data.reduce((x, r) => x + (r.marks / (r.examinations as Row)?.max_marks) * 100, 0) / results.data.length) : null;
+      const validResults = (results.data ?? []).filter((r: Row) => Number(r.examinations?.max_marks) > 0);
+      const average = validResults.length ? Math.round(validResults.reduce((x, r: Row) => x + (Number(r.marks) / Number(r.examinations.max_marks)) * 100, 0) / validResults.length) : null;
       return { pct, pending, exams: exams.data ?? [], results: results.data ?? [], balance: (fees.data ?? []).reduce((x, r) => x + Math.max(0, r.amount - r.paid), 0), average, timetable: timetable.data ?? [], notices: notices.data ?? [] };
     },
   });
@@ -148,7 +149,7 @@ function StudentDashboard() {
     </div>
     <div className="mt-5 grid gap-4 lg:grid-cols-2">
       <Panel title="Today's classes" action={<SeeAll page="timetable" />}>
-        {list.isLoading ? <ListSkeleton /> : !d?.timetable.length ? <EmptyState icon={CalendarClock} title="No classes today" text="Check your weekly timetable for the next classes." /> : <ul className="space-y-3">{d.timetable.map((t) => <li key={t.id} className="flex items-center gap-3"><span className="rounded-lg bg-accent p-2 text-accent-foreground"><BookOpen className="size-4" /></span><div><p className="text-sm font-medium">{t.subjects?.name}</p><p className="text-xs text-muted-foreground">{fmtTime(t.start_time)}–{fmtTime(t.end_time)} {t.room ? `· Room ${t.room}` : ""}</p></div></li>)}</ul>}
+        {list.isLoading ? <ListSkeleton /> : !d?.timetable.length ? <EmptyState icon={CalendarClock} title="No classes today" text="Check your weekly timetable for the next classes." /> : <ul className="space-y-3">{d.timetable.map((t: Row) => <li key={t.id} className="flex items-center gap-3"><span className="rounded-lg bg-accent p-2 text-accent-foreground"><BookOpen className="size-4" /></span><div><p className="text-sm font-medium">{t.subjects?.name}</p><p className="text-xs text-muted-foreground">{fmtTime(t.start_time)}–{fmtTime(t.end_time)} {t.room ? `· Room ${t.room}` : ""}</p></div></li>)}</ul>}
       </Panel>
       <Panel title="Assignments to finish" action={<SeeAll page="assignments" />}>
         {list.isLoading ? <ListSkeleton /> : !d?.pending.length ? <EmptyState title="All caught up" text="There are no assignments waiting for your submission." /> : <ul className="divide-y">{d.pending.slice(0, 4).map((a) => <li key={a.id} className="flex items-center justify-between gap-3 py-2.5 first:pt-0"><div className="min-w-0"><p className="truncate text-sm font-medium">{a.title}</p><p className="text-xs text-muted-foreground">{a.subject_name} · Due {fmtDate(a.due_at)}</p></div><StatusBadge status={new Date(a.due_at) < new Date() ? "overdue" : "pending"} /></li>)}</ul>}
@@ -193,7 +194,7 @@ function TeacherDashboard() {
     </div>
     <div className="mt-5 grid gap-4 lg:grid-cols-2">
       <Panel title="Today's teaching schedule" action={<SeeAll page="timetable" />}>
-        {list.isLoading ? <ListSkeleton /> : !d?.schedule.length ? <EmptyState icon={CalendarClock} title="No classes today" /> : <ul className="space-y-3">{d.schedule.map((s) => <li key={s.id} className="flex gap-3"><span className="rounded-lg bg-accent p-2 text-accent-foreground"><BookOpen className="size-4" /></span><div><p className="text-sm font-medium">{s.subjects?.name}</p><p className="text-xs text-muted-foreground">{sectionLabel(s.sections)}</p><p className="text-xs text-muted-foreground">{fmtTime(s.start_time)}–{fmtTime(s.end_time)} {s.room ? `· Room ${s.room}` : ""}</p></div></li>)}</ul>}
+        {list.isLoading ? <ListSkeleton /> : !d?.schedule.length ? <EmptyState icon={CalendarClock} title="No classes today" /> : <ul className="space-y-3">{d.schedule.map((s: Row) => <li key={s.id} className="flex gap-3"><span className="rounded-lg bg-accent p-2 text-accent-foreground"><BookOpen className="size-4" /></span><div><p className="text-sm font-medium">{s.subjects?.name}</p><p className="text-xs text-muted-foreground">{sectionLabel(s.sections)}</p><p className="text-xs text-muted-foreground">{fmtTime(s.start_time)}–{fmtTime(s.end_time)} {s.room ? `· Room ${s.room}` : ""}</p></div></li>)}</ul>}
       </Panel>
       <Panel title="Assignment progress" action={<SeeAll page="assignments" />}>
         {list.isLoading ? <ListSkeleton /> : !d?.assignments.length ? <EmptyState title="No assignments yet" text="Publish an assignment for one of your classes." /> : <ul className="space-y-4">{d.assignments.slice(0, 4).map((a) => <li key={a.id}><div className="flex justify-between gap-2"><p className="truncate text-sm font-medium">{a.title}</p><span className="shrink-0 text-xs text-muted-foreground">{a.submissions}/{a.class_size} submitted</span></div><div className="mt-1.5 h-1.5 rounded-full bg-muted"><div className="h-full rounded-full bg-brand" style={{ width: `${a.class_size ? Math.min(100, (a.submissions / a.class_size) * 100) : 0}%` }} /></div><p className="mt-1 text-xs text-muted-foreground">{a.graded} graded · Due {fmtDate(a.due_at)}</p></li>)}</ul>}

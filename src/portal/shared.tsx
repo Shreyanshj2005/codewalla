@@ -2,17 +2,20 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { useServerFn } from "@tanstack/react-start";
 import {
-  Bot, CalendarDays, Check, ChevronLeft, ChevronRight, Download, ExternalLink, Loader2, MessageSquarePlus, Moon, RotateCcw, Send, Sparkles, Sun, X,
+  Bot, CalendarDays, Check, ChevronLeft, ChevronRight, ChevronsUpDown, Download, ExternalLink, Eye, Loader2, MessageSquarePlus, Moon, RotateCcw, Search, Send, Sparkles, Sun, X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 
 import { EmptyState, ErrorState, ListSkeleton, PageHeader, Panel, StatusBadge } from "@/components/common";
-import { CrudPage, RelationSelect, TabsPage, type CrudConfig } from "@/components/crud/CrudPage";
+import { CrudPage, TabsPage, type CrudConfig } from "@/components/crud/CrudPage";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
+import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Textarea } from "@/components/ui/textarea";
 import { supabase } from "@/integrations/supabase/client";
 import { askAssistant } from "@/lib/assistant.functions";
@@ -21,7 +24,7 @@ import { PORTAL_LABEL } from "@/lib/nav";
 import { useMe, type ActiveMe } from "@/lib/session";
 import { getTheme, setTheme, type Theme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
-import { materialFolder, REL, sectionLabel, subjectLabel, uploadFile } from "./configs";
+import { materialFolder, NONE_ID, REL, sectionLabel, subjectLabel, uploadFile, useDirectory } from "./configs";
 
 /** The classes (subject + section) a teacher is assigned to. */
 export function useMyClasses() {
@@ -50,24 +53,27 @@ export function useMyClasses() {
 /* ---------------------------------- Notices ---------------------------------- */
 export function NoticesPage() {
   const me = useMe();
+  const dir = useDirectory();
+  const [viewing, setViewing] = useState<Row | null>(null);
   const mine = (r: Row) => me.role === "admin" || r.author_id === me.userId;
+  const authorName = (r: Row) => dir.data?.map.get(r.author_id) ?? (r.author_id === me.userId ? me.fullName : "—");
   const config: CrudConfig = {
     id: "notices",
     title: me.role === "teacher" ? "Announcements" : "Notice Board",
     description: me.role === "student" ? "Notices from your institution and teachers." : "Publish notices; the people they are for get a notification.",
     table: "announcements",
-    select: "*, profiles(full_name)",
     searchColumns: ["title", "body"],
+    filters: [{ key: "audience", label: "Audience", options: [{ value: "all", label: "Everyone" }, { value: "students", label: "Students" }, { value: "teachers", label: "Teachers" }], apply: (q, v) => q.eq("audience", v) }],
     noun: "Notice",
     columns: [
       { label: "Notice", value: (r) => r.title, sort: "title", render: (r) => (
-        <div className="max-w-xl whitespace-normal">
+        <button type="button" onClick={() => setViewing(r)} className="max-w-xl whitespace-normal text-left hover:text-primary">
           <p className="font-medium">{r.title}</p>
           <p className="line-clamp-2 text-sm text-muted-foreground">{r.body}</p>
-        </div>
+        </button>
       ) },
       { label: "For", value: (r) => r.audience, render: (r) => <StatusBadge status={r.audience} label={r.audience === "all" ? "Everyone" : r.audience} /> },
-      { label: "Posted by", value: (r) => r.profiles?.full_name },
+      { label: "Posted by", value: authorName },
       { label: "Date", value: (r) => fmtDate(r.created_at), sort: "created_at" },
     ],
     fields: [
@@ -84,33 +90,80 @@ export function NoticesPage() {
     canEdit: me.role !== "student" && mine,
     canDelete: me.role !== "student" && mine,
     beforeSave: (p, { editing }) => (editing ? p : { ...p, author_id: me.userId }),
+    rowActions: [{ label: "Read full notice", icon: Eye, run: (r) => setViewing(r) }],
   };
-  return <CrudPage config={config} />;
+  return (
+    <>
+      <CrudPage config={config} />
+      <Dialog open={!!viewing} onOpenChange={(o) => !o && setViewing(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{viewing?.title}</DialogTitle>
+            <DialogDescription>
+              Posted by {viewing ? authorName(viewing) : ""} · {fmtDateTime(viewing?.created_at)}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="whitespace-pre-wrap break-words text-sm leading-relaxed">{viewing?.body}</div>
+          <DialogFooter>
+            <StatusBadge status={viewing?.audience} label={viewing?.audience === "all" ? "Everyone" : viewing?.audience} />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }
 
 /* ----------------------------------- Leave ----------------------------------- */
 export function LeavePage() {
   const me = useMe();
   const admin = me.role === "admin";
-  const review = async (r: Row, status: "approved" | "rejected") => {
-    const { error } = await db.from("leave_applications").update({ status, reviewed_by: me.userId }).eq("id", r.id);
-    if (error) throw error;
+  const dir = useDirectory();
+  const queryClient = useQueryClient();
+  const [viewing, setViewing] = useState<Row | null>(null);
+  const [reviewing, setReviewing] = useState<{ row: Row; status: "approved" | "rejected" } | null>(null);
+  const [reviewNote, setReviewNote] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const submitReview = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!reviewing) return;
+    setBusy(true);
+    try {
+      const { error } = await db
+        .from("leave_applications")
+        .update({ status: reviewing.status, reviewed_by: me.userId, review_note: reviewNote.trim() || null })
+        .eq("id", reviewing.row.id);
+      if (error) throw error;
+      toast.success(reviewing.status === "approved" ? "Leave approved." : "Leave rejected.");
+      setReviewing(null);
+      setReviewNote("");
+      await queryClient.invalidateQueries({ queryKey: ["crud"] });
+    } catch (err) {
+      toast.error(friendlyError(err));
+    } finally {
+      setBusy(false);
+    }
   };
+
   const config: CrudConfig = {
     id: "leave",
     title: admin ? "Leave Management" : "Leave Applications",
     description: admin ? "Approve or reject leave requests from students and faculty." : "Apply for leave and follow the decision.",
     table: "leave_applications",
-    select: "*, profiles(full_name, email)",
+    select: admin ? "*, profiles(full_name, email)" : "*",
     noun: admin ? "Leave request" : "Leave application",
     filter: (q) => (admin ? q : q.eq("applicant_id", me.userId)),
-    filters: [{ key: "status", label: "Status", options: ["pending", "approved", "rejected"].map((v) => ({ value: v, label: v[0]?.toUpperCase() + v.slice(1) })), apply: (q, v) => q.eq("status", v) }],
+    filters: [
+      { key: "status", label: "Status", options: ["pending", "approved", "rejected"].map((v) => ({ value: v, label: v[0]?.toUpperCase() + v.slice(1) })), apply: (q, v) => q.eq("status", v) },
+      ...(admin ? [{ key: "applicant_role", label: "Role", options: [{ value: "student", label: "Student" }, { value: "teacher", label: "Teacher" }], apply: (q: any, v: string) => q.eq("applicant_role", v) }] : []),
+    ],
     columns: [
-      ...(admin ? [{ label: "Applicant", value: (r: Row) => r.profiles?.full_name }, { label: "Role", value: (r: Row) => r.applicant_role, render: (r: Row) => <span className="capitalize">{r.applicant_role}</span> }] : []),
+      ...(admin ? [{ label: "Applicant", value: (r: Row) => r.profiles?.full_name ?? dir.data?.map.get(r.applicant_id) }, { label: "Role", value: (r: Row) => r.applicant_role, render: (r: Row) => <span className="capitalize">{r.applicant_role}</span> }] : []),
       { label: "From", value: (r) => fmtDate(r.from_date), sort: "from_date" },
       { label: "To", value: (r) => fmtDate(r.to_date), sort: "to_date" },
-      { label: "Reason", value: (r) => r.reason, render: (r) => <span className="line-clamp-2 max-w-sm whitespace-normal">{r.reason}</span> },
+      { label: "Reason", value: (r) => r.reason, render: (r) => <button type="button" onClick={() => setViewing(r)} className="line-clamp-2 max-w-sm whitespace-normal text-left hover:text-primary">{r.reason}</button> },
       { label: "Status", value: (r) => r.status, render: (r) => <StatusBadge status={r.status} /> },
+      { label: "Review note", value: (r) => r.review_note, render: (r) => <span className="line-clamp-1 max-w-xs text-muted-foreground">{r.review_note || "—"}</span> },
     ],
     fields: [
       { name: "from_date", label: "From", type: "date", required: true },
@@ -123,14 +176,62 @@ export function LeavePage() {
       if (p.to_date < p.from_date) throw new Error("The end date can't be before the start date.");
       return { ...p, applicant_id: me.userId, applicant_role: me.role };
     },
-    rowActions: admin
-      ? [
-          { label: "Approve", icon: Check, show: (r) => r.status === "pending", run: (r) => review(r, "approved"), success: "Leave approved." },
-          { label: "Reject", icon: X, show: (r) => r.status === "pending", run: (r) => review(r, "rejected"), success: "Leave rejected." },
-        ]
-      : [],
+    rowActions: [
+      { label: "View details", icon: Eye, run: (r) => setViewing(r) },
+      ...(admin
+        ? [
+            { label: "Approve", icon: Check, show: (r: Row) => r.status === "pending", run: (r: Row) => { setReviewNote(""); setReviewing({ row: r, status: "approved" }); } },
+            { label: "Reject", icon: X, show: (r: Row) => r.status === "pending", run: (r: Row) => { setReviewNote(""); setReviewing({ row: r, status: "rejected" }); } },
+          ]
+        : []),
+    ],
   };
-  return <CrudPage config={config} />;
+  return (
+    <>
+      <CrudPage config={config} />
+      <Dialog open={!!viewing} onOpenChange={(o) => !o && setViewing(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Leave application</DialogTitle>
+            <DialogDescription>
+              {viewing ? `${fmtDate(viewing.from_date)} – ${fmtDate(viewing.to_date)}` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          {viewing && (
+            <dl className="space-y-3 text-sm">
+              {admin && <div><dt className="text-xs text-muted-foreground">Applicant</dt><dd className="font-medium">{viewing.profiles?.full_name ?? dir.data?.map.get(viewing.applicant_id) ?? "—"} <span className="capitalize text-muted-foreground">({viewing.applicant_role})</span></dd></div>}
+              <div><dt className="text-xs text-muted-foreground">Status</dt><dd className="mt-1"><StatusBadge status={viewing.status} /></dd></div>
+              <div><dt className="text-xs text-muted-foreground">Reason</dt><dd className="mt-0.5 whitespace-pre-wrap break-words">{viewing.reason}</dd></div>
+              {viewing.reviewed_by && <div><dt className="text-xs text-muted-foreground">Reviewed by</dt><dd>{dir.data?.map.get(viewing.reviewed_by) ?? "Administrator"}</dd></div>}
+              {viewing.review_note && <div><dt className="text-xs text-muted-foreground">Review note</dt><dd className="mt-0.5 whitespace-pre-wrap break-words">{viewing.review_note}</dd></div>}
+            </dl>
+          )}
+        </DialogContent>
+      </Dialog>
+      <Dialog open={!!reviewing} onOpenChange={(o) => !busy && !o && setReviewing(null)}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>{reviewing?.status === "approved" ? "Approve leave request" : "Reject leave request"}</DialogTitle>
+            <DialogDescription>
+              {reviewing ? `${reviewing.row.profiles?.full_name ?? dir.data?.map.get(reviewing.row.applicant_id) ?? "Applicant"} · ${fmtDate(reviewing.row.from_date)} – ${fmtDate(reviewing.row.to_date)}` : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <form onSubmit={submitReview} className="space-y-4">
+            <div className="space-y-1.5">
+              <Label htmlFor="leave-review-note">Review note (optional)</Label>
+              <Textarea id="leave-review-note" rows={3} placeholder="Add a short note for the applicant…" value={reviewNote} onChange={(e) => setReviewNote(e.target.value)} />
+            </div>
+            <DialogFooter>
+              <Button type="button" variant="outline" disabled={busy} onClick={() => setReviewing(null)}>Cancel</Button>
+              <Button type="submit" variant={reviewing?.status === "rejected" ? "destructive" : "default"} disabled={busy}>
+                {busy && <Loader2 className="animate-spin" />} {reviewing?.status === "approved" ? "Approve" : "Reject"}
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }
 
 /* ---------------------------------- Library ---------------------------------- */
@@ -146,6 +247,9 @@ export function LibraryPage() {
     orderBy: { column: "title", ascending: true },
     searchColumns: ["title", "author", "isbn", "category"],
     searchPlaceholder: "Search by title, author or ISBN…",
+    filters: [
+      { key: "availability", label: "Availability", options: [{ value: "available", label: "Available" }, { value: "out", label: "All issued" }], apply: (q, v) => (v === "available" ? q.gt("available_copies", 0) : q.eq("available_copies", 0)) },
+    ],
     columns: [
       { label: "Title", value: (r) => r.title, sort: "title", render: (r) => <span className="font-medium">{r.title}</span> },
       { label: "Author", value: (r) => r.author, sort: "author" },
@@ -174,6 +278,13 @@ export function LibraryPage() {
     noun: "Loan",
     orderBy: { column: "issued_at", ascending: false },
     filter: (q) => (admin ? q : q.eq("borrower_id", me.userId)),
+    filters: [
+      {
+        key: "loan_status", label: "Status",
+        options: [{ value: "issued", label: "Issued" }, { value: "overdue", label: "Overdue" }, { value: "returned", label: "Returned" }],
+        apply: (q, v) => (v === "returned" ? q.not("returned_at", "is", null) : v === "overdue" ? q.is("returned_at", null).lt("due_at", today()) : q.is("returned_at", null).gte("due_at", today())),
+      },
+    ],
     columns: [
       { label: "Book", value: (r) => r.library_books?.title, render: (r) => <span className="font-medium">{r.library_books?.title}</span> },
       ...(admin ? [{ label: "Borrower", value: (r: Row) => r.profiles?.full_name }] : []),
@@ -188,6 +299,10 @@ export function LibraryPage() {
       { name: "due_at", label: "Return by", type: "date", required: true },
     ],
     canCreate: admin, canDelete: admin,
+    beforeSave: (p) => {
+      if (p.due_at < today()) throw new Error("The return date can't be in the past.");
+      return p;
+    },
     rowActions: admin
       ? [{
           label: "Mark returned", icon: RotateCcw, show: (r) => !r.returned_at, success: "Book marked as returned.",
@@ -215,6 +330,8 @@ export function LibraryPage() {
 export function PlacementsPage() {
   const me = useMe();
   const admin = me.role === "admin";
+  const [viewing, setViewing] = useState<Row | null>(null);
+  const stamp = today();
   const config: CrudConfig = {
     id: "placements",
     title: admin ? "Placement Management" : "Placement & Internship",
@@ -223,9 +340,14 @@ export function PlacementsPage() {
     noun: "Opportunity",
     orderBy: { column: "deadline", ascending: true },
     searchColumns: ["company", "role", "location"],
-    filters: [{ key: "type", label: "Type", options: [{ value: "job", label: "Job" }, { value: "internship", label: "Internship" }], apply: (q, v) => q.eq("type", v) }],
+    filters: [
+      { key: "type", label: "Type", options: [{ value: "job", label: "Job" }, { value: "internship", label: "Internship" }], apply: (q, v) => q.eq("type", v) },
+      { key: "window", label: "Status", options: [{ value: "open", label: "Open" }, { value: "closed", label: "Closed" }], apply: (q, v) => (v === "open" ? q.gte("deadline", stamp) : q.lt("deadline", stamp)) },
+    ],
     columns: [
-      { label: "Company", value: (r) => r.company, sort: "company", render: (r) => <span className="font-medium">{r.company}</span> },
+      { label: "Company", value: (r) => r.company, sort: "company", render: (r) => (
+        <button type="button" onClick={() => setViewing(r)} className="text-left font-medium hover:text-primary">{r.company}</button>
+      ) },
       { label: "Role", value: (r) => r.role, render: (r) => (
         <div className="max-w-sm whitespace-normal"><p>{r.role}</p>{r.description && <p className="line-clamp-2 text-xs text-muted-foreground">{r.description}</p>}</div>
       ) },
@@ -233,6 +355,7 @@ export function PlacementsPage() {
       { label: "Package", value: (r) => r.package },
       { label: "Location", value: (r) => r.location },
       { label: "Apply by", value: (r) => fmtDate(r.deadline), sort: "deadline" },
+      { label: "Status", value: (r) => (r.deadline < stamp ? "closed" : "open"), render: (r) => <StatusBadge status={r.deadline < stamp ? "inactive" : "active"} label={r.deadline < stamp ? "Closed" : "Open"} /> },
     ],
     fields: [
       { name: "company", label: "Company", required: true },
@@ -249,9 +372,47 @@ export function PlacementsPage() {
       if (p.apply_url && !/^https?:\/\//i.test(p.apply_url)) throw new Error("The application link must start with http:// or https://");
       return p;
     },
-    rowActions: [{ label: "Open application link", icon: ExternalLink, show: (r) => !!r.apply_url, run: (r) => void window.open(r.apply_url, "_blank", "noopener,noreferrer") }],
+    rowActions: [
+      { label: "View details", icon: Eye, run: (r) => setViewing(r) },
+      { label: "Open application link", icon: ExternalLink, show: (r) => !!r.apply_url, run: (r) => void window.open(r.apply_url, "_blank", "noopener,noreferrer") },
+    ],
   };
-  return <CrudPage config={config} />;
+  return (
+    <>
+      <CrudPage config={config} />
+      <Dialog open={!!viewing} onOpenChange={(o) => !o && setViewing(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{viewing?.role}</DialogTitle>
+            <DialogDescription>{viewing?.company} · {viewing?.type}</DialogDescription>
+          </DialogHeader>
+          {viewing && (
+            <div className="space-y-4 text-sm">
+              <dl className="grid grid-cols-2 gap-3">
+                <div><dt className="text-xs text-muted-foreground">Package / stipend</dt><dd className="font-medium">{viewing.package || "—"}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Location</dt><dd className="font-medium">{viewing.location || "—"}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Apply by</dt><dd className="font-medium">{fmtDate(viewing.deadline)}</dd></div>
+                <div><dt className="text-xs text-muted-foreground">Status</dt><dd className="mt-0.5"><StatusBadge status={viewing.deadline < stamp ? "inactive" : "active"} label={viewing.deadline < stamp ? "Closed" : "Open"} /></dd></div>
+              </dl>
+              {viewing.description && (
+                <div>
+                  <p className="text-xs text-muted-foreground">Details</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words leading-relaxed">{viewing.description}</p>
+                </div>
+              )}
+              {viewing.apply_url && (
+                <DialogFooter>
+                  <Button asChild>
+                    <a href={viewing.apply_url} target="_blank" rel="noopener noreferrer"><ExternalLink /> Open application link</a>
+                  </Button>
+                </DialogFooter>
+              )}
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }
 
 /* ----------------------------------- Exams ----------------------------------- */
@@ -260,6 +421,12 @@ export function ExamsList({ title }: { title?: string }) {
   const admin = me.role === "admin";
   const classes = useMyClasses();
   const sectionIds = [...new Set((classes.data ?? []).map((c) => c.section_id))];
+  const sectionsMeta = useQuery({
+    queryKey: ["sections-semesters"],
+    enabled: admin,
+    staleTime: 60_000,
+    queryFn: async () => new Map<string, string>(((await db.from("sections").select("id, semester_id")).data ?? []).map((s: Row) => [s.id as string, s.semester_id as string])),
+  });
   const setPublished = async (r: Row, results_published: boolean) => {
     const { error } = await db.from("examinations").update({ results_published }).eq("id", r.id);
     if (error) throw error;
@@ -272,7 +439,10 @@ export function ExamsList({ title }: { title?: string }) {
     noun: "Examination",
     orderBy: { column: "exam_date", ascending: true },
     searchColumns: ["name", "room"],
-    filter: (q) => (me.role === "student" ? q.eq("section_id", me.student?.section_id ?? "00000000-0000-0000-0000-000000000000") : me.role === "teacher" ? q.in("section_id", sectionIds.length ? sectionIds : ["00000000-0000-0000-0000-000000000000"]) : q),
+    filters: [
+      { key: "results_published", label: "Results", options: [{ value: "true", label: "Published" }, { value: "false", label: "Not published" }], apply: (q, v) => q.eq("results_published", v === "true") },
+    ],
+    filter: (q) => (me.role === "student" ? q.eq("section_id", me.student?.section_id ?? NONE_ID) : me.role === "teacher" ? q.in("section_id", sectionIds.length ? sectionIds : [NONE_ID]) : q),
     columns: [
       { label: "Examination", value: (r) => r.name, sort: "name", render: (r) => <span className="font-medium">{r.name}</span> },
       { label: "Subject", value: (r) => subjectLabel(r.subjects) },
@@ -286,7 +456,16 @@ export function ExamsList({ title }: { title?: string }) {
     fields: [
       { name: "name", label: "Examination name", required: true, placeholder: "e.g. Mid-term", full: true },
       { name: "section_id", label: "Class", type: "relation", required: true, relation: REL.section },
-      { name: "subject_id", label: "Subject", type: "relation", required: true, relation: REL.subject },
+      {
+        name: "subject_id", label: "Subject", type: "relation", required: true,
+        relation: {
+          ...REL.subject, cacheKey: "exam-subject-by-section", deps: ["section_id"],
+          clientFilter: (rows, v) => {
+            const semId = v.section_id ? sectionsMeta.data?.get(v.section_id) : undefined;
+            return semId ? rows.filter((r) => r.semester_id === semId) : rows;
+          },
+        },
+      },
       { name: "exam_date", label: "Date", type: "date", required: true },
       { name: "start_time", label: "Start time", type: "time" },
       { name: "duration_minutes", label: "Duration (minutes)", type: "number", required: true, default: 180, min: 1 },
@@ -333,8 +512,8 @@ export function MaterialsPage() {
     ],
     fields: [
       { name: "title", label: "Title", required: true, full: true },
-      { name: "subject_id", label: "Subject", type: "relation", required: true, relation: me.role === "teacher" ? { ...REL.subject, filter: (q) => q.in("id", subjectIds.length ? subjectIds : none) } : REL.subject },
-      { name: "section_id", label: "Section (leave empty for all)", type: "relation", relation: me.role === "teacher" ? { ...REL.section, filter: (q) => q.in("id", sectionIds.length ? sectionIds : none) } : REL.section },
+      { name: "subject_id", label: "Subject", type: "relation", required: true, relation: me.role === "teacher" ? { ...REL.subject, cacheKey: `mat-sub-${subjectIds.join(",")}`, filter: (q) => q.in("id", subjectIds.length ? subjectIds : none) } : REL.subject },
+      { name: "section_id", label: "Section (leave empty for all)", type: "relation", relation: me.role === "teacher" ? { ...REL.section, cacheKey: `mat-sec-${sectionIds.join(",")}`, filter: (q) => q.in("id", sectionIds.length ? sectionIds : none) } : REL.section },
       { name: "description", label: "Description", type: "textarea" },
       { name: "file", label: "File (up to 20 MB)", type: "file", required: true, only: "create", full: true },
     ],
@@ -354,17 +533,19 @@ export function MaterialsPage() {
 /* --------------------------------- Timetable --------------------------------- */
 export function TimetablePage() {
   const me = useMe();
+  const dir = useDirectory();
   const list = useQuery({
     queryKey: ["timetable", me.role, me.userId],
     queryFn: async () => {
-      let q = db.from("timetables").select("*, subjects(name, code), sections(name, semesters(number, courses(name))), teachers(profiles(full_name))").order("start_time");
-      if (me.role === "student") q = q.eq("section_id", me.student?.section_id ?? "00000000-0000-0000-0000-000000000000");
-      if (me.role === "teacher") q = q.eq("teacher_id", me.teacher?.id ?? "00000000-0000-0000-0000-000000000000");
+      let q = db.from("timetables").select("*, subjects(name, code), sections(name, semesters(number, courses(name))), teachers(user_id)").order("start_time");
+      if (me.role === "student") q = q.eq("section_id", me.student?.section_id ?? NONE_ID);
+      if (me.role === "teacher") q = q.eq("teacher_id", me.teacher?.id ?? NONE_ID);
       const { data, error } = await q.limit(500);
       if (error) throw error;
       return data as Row[];
     },
   });
+  const teacherName = (s: Row) => (s.teachers?.user_id ? dir.data?.map.get(s.teachers.user_id) : undefined);
   const todayNo = isoWeekday();
   const used = new Set((list.data ?? []).map((r) => r.day_of_week as number));
   const days = DAYS.map((name, i) => ({ name, no: i + 1 })).filter((d) => d.no <= 6 || used.has(d.no));
@@ -393,7 +574,7 @@ export function TimetablePage() {
                         <p className="text-xs text-muted-foreground">
                           {fmtTime(s.start_time)}–{fmtTime(s.end_time)}
                           {s.room ? ` · Room ${s.room}` : ""}
-                          {me.role === "student" ? (s.teachers?.profiles?.full_name ? ` · ${s.teachers.profiles.full_name}` : "") : ` · ${sectionLabel(s.sections)}`}
+                          {me.role === "student" ? (teacherName(s) ? ` · ${teacherName(s)}` : "") : ` · ${sectionLabel(s.sections)}`}
                         </p>
                       </li>
                     ))}
@@ -423,6 +604,8 @@ export function CalendarPage() {
     const d = new Date();
     return new Date(d.getFullYear(), d.getMonth(), 1);
   });
+  const [kindFilter, setKindFilter] = useState<"all" | CalEvent["kind"]>("all");
+  const [selectedDate, setSelectedDate] = useState<string>("");
   const y = cursor.getFullYear();
   const m = cursor.getMonth();
   const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
@@ -433,7 +616,7 @@ export function CalendarPage() {
     queryKey: ["calendar", me.userId, first],
     queryFn: async () => {
       let exams = db.from("examinations").select("name, exam_date, subjects(name)").gte("exam_date", first).lte("exam_date", last);
-      if (me.role === "student") exams = exams.eq("section_id", me.student?.section_id ?? "00000000-0000-0000-0000-000000000000");
+      if (me.role === "student") exams = exams.eq("section_id", me.student?.section_id ?? NONE_ID);
       const [e, a, f, l] = await Promise.all([
         exams,
         db.from("v_assignment_overview").select("title, due_at, subject_name").eq("status", "published").gte("due_at", `${first}T00:00:00`).lte("due_at", `${last}T23:59:59`),
@@ -447,21 +630,29 @@ export function CalendarPage() {
       for (const r of (a.data ?? []) as Row[]) out.push({ date: iso(new Date(r.due_at)), label: `Due: ${r.title}`, kind: "assignment" });
       for (const r of (f.data ?? []) as Row[]) out.push({ date: r.due_date, label: `Fee due: ${r.name}`, kind: "fee" });
       for (const r of (l.data ?? []) as Row[]) {
-        for (let d = new Date(`${r.from_date}T00:00:00`); iso(d) <= r.to_date; d.setDate(d.getDate() + 1)) out.push({ date: iso(d), label: "On leave", kind: "leave" });
+        for (let d = new Date(`${r.from_date}T00:00:00`); iso(d) <= r.to_date; d.setDate(d.getDate() + 1)) {
+          const dStr = iso(d);
+          if (dStr >= first && dStr <= last) out.push({ date: dStr, label: "Approved leave", kind: "leave" });
+        }
       }
       return out.sort((x, z) => x.date.localeCompare(z.date));
     },
   });
 
+  const visibleEvents = useMemo(
+    () => (events.data ?? []).filter((ev) => kindFilter === "all" || ev.kind === kindFilter),
+    [events.data, kindFilter],
+  );
   const lead = (cursor.getDay() + 6) % 7;
   const daysInMonth = new Date(y, m + 1, 0).getDate();
   const cells = [...Array.from({ length: lead }, () => null), ...Array.from({ length: daysInMonth }, (_, i) => i + 1)];
   const byDate = useMemo(() => {
     const map = new Map<string, CalEvent[]>();
-    for (const ev of events.data ?? []) map.set(ev.date, [...(map.get(ev.date) ?? []), ev]);
+    for (const ev of visibleEvents) map.set(ev.date, [...(map.get(ev.date) ?? []), ev]);
     return map;
-  }, [events.data]);
+  }, [visibleEvents]);
   const todayIso = today();
+  const sidebarEvents = selectedDate ? (byDate.get(selectedDate) ?? []) : visibleEvents;
 
   return (
     <div>
@@ -470,12 +661,30 @@ export function CalendarPage() {
         description="Exams, assignment deadlines, fee due dates and your approved leave."
         actions={
           <>
-            <Button variant="outline" size="icon" aria-label="Previous month" onClick={() => setCursor(new Date(y, m - 1, 1))}><ChevronLeft /></Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                const now = new Date();
+                setCursor(new Date(now.getFullYear(), now.getMonth(), 1));
+                setSelectedDate(todayIso);
+              }}
+            >
+              Today
+            </Button>
+            <Button variant="outline" size="icon" aria-label="Previous month" onClick={() => { setCursor(new Date(y, m - 1, 1)); setSelectedDate(""); }}><ChevronLeft /></Button>
             <span className="min-w-36 text-center text-sm font-semibold">{cursor.toLocaleDateString("en-IN", { month: "long", year: "numeric" })}</span>
-            <Button variant="outline" size="icon" aria-label="Next month" onClick={() => setCursor(new Date(y, m + 1, 1))}><ChevronRight /></Button>
+            <Button variant="outline" size="icon" aria-label="Next month" onClick={() => { setCursor(new Date(y, m + 1, 1)); setSelectedDate(""); }}><ChevronRight /></Button>
           </>
         }
       />
+      <div className="mb-4 flex flex-wrap gap-2">
+        {(["all", "exam", "assignment", "fee", "leave"] as const).map((k) => (
+          <Button key={k} size="sm" variant={kindFilter === k ? "default" : "outline"} className="capitalize" onClick={() => setKindFilter(k)}>
+            {k === "all" ? "All events" : k}
+          </Button>
+        ))}
+      </div>
       <div className="grid gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <Panel className="p-3">
           <div className="grid grid-cols-7 text-center text-xs font-medium text-muted-foreground">
@@ -486,8 +695,18 @@ export function CalendarPage() {
               if (day === null) return <div key={`b${i}`} />;
               const date = `${y}-${String(m + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
               const evs = byDate.get(date) ?? [];
+              const selected = selectedDate === date;
               return (
-                <div key={date} className={cn("min-h-20 rounded-lg border p-1.5", date === todayIso && "border-primary bg-accent/50")}>
+                <button
+                  type="button"
+                  key={date}
+                  onClick={() => setSelectedDate(selected ? "" : date)}
+                  className={cn(
+                    "min-h-20 rounded-lg border p-1.5 text-left transition-colors hover:border-primary/60",
+                    date === todayIso && "border-primary bg-accent/50",
+                    selected && "ring-2 ring-primary",
+                  )}
+                >
                   <p className={cn("text-xs font-medium", date === todayIso && "text-primary")}>{day}</p>
                   <div className="mt-1 space-y-1">
                     {evs.slice(0, 2).map((ev, j) => (
@@ -495,20 +714,23 @@ export function CalendarPage() {
                     ))}
                     {evs.length > 2 && <p className="text-[10px] text-muted-foreground">+{evs.length - 2} more</p>}
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
         </Panel>
-        <Panel title="This month">
-          {events.isLoading ? <ListSkeleton /> : !events.data?.length ? (
-            <EmptyState icon={CalendarDays} title="Nothing scheduled" text="No events fall in this month." />
+        <Panel
+          title={selectedDate ? fmtDate(selectedDate) : "This month"}
+          action={selectedDate ? <Button variant="ghost" size="sm" onClick={() => setSelectedDate("")}>Show month</Button> : undefined}
+        >
+          {events.isLoading ? <ListSkeleton /> : !sidebarEvents.length ? (
+            <EmptyState icon={CalendarDays} title="Nothing scheduled" text={selectedDate ? "No events on this day." : "No events fall in this month."} />
           ) : (
             <ul className="space-y-2.5">
-              {events.data.filter((ev) => ev.kind !== "leave").concat(events.data.filter((ev) => ev.kind === "leave").slice(0, 1)).map((ev, i) => (
+              {sidebarEvents.map((ev, i) => (
                 <li key={i} className="flex items-start gap-3">
                   <span className={cn("mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase", KIND_STYLE[ev.kind])}>{ev.kind}</span>
-                  <div className="min-w-0"><p className="truncate text-sm">{ev.label}</p><p className="text-xs text-muted-foreground">{fmtDate(ev.date)}</p></div>
+                  <div className="min-w-0"><p className="text-sm">{ev.label}</p><p className="text-xs text-muted-foreground">{fmtDate(ev.date)}</p></div>
                 </li>
               ))}
             </ul>
@@ -522,10 +744,12 @@ export function CalendarPage() {
 /* ---------------------------------- Messages --------------------------------- */
 export function MessagesPage() {
   const me = useMe();
+  const dir = useDirectory();
   const queryClient = useQueryClient();
   const [active, setActive] = useState<string>("");
   const [draft, setDraft] = useState("");
   const [picking, setPicking] = useState(false);
+  const [threadSearch, setThreadSearch] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
   const key = ["messages", me.userId];
   const list = useQuery({
@@ -534,7 +758,7 @@ export function MessagesPage() {
     queryFn: async () => {
       const { data, error } = await db
         .from("messages")
-        .select("*, sender:profiles!messages_sender_id_fkey(full_name), recipient:profiles!messages_recipient_id_fkey(full_name)")
+        .select("*")
         .order("created_at", { ascending: false })
         .limit(300);
       if (error) throw error;
@@ -546,19 +770,21 @@ export function MessagesPage() {
     for (const msg of list.data ?? []) {
       const mineSent = msg.sender_id === me.userId;
       const id = mineSent ? msg.recipient_id : msg.sender_id;
-      const t = map.get(id) ?? { id, name: (mineSent ? msg.recipient?.full_name : msg.sender?.full_name) ?? "Unknown", last: msg, unread: 0 };
+      const resolvedName = dir.data?.map.get(id) ?? "Campus user";
+      const t = map.get(id) ?? { id, name: resolvedName, last: msg, unread: 0 };
       if (!mineSent && !msg.read_at) t.unread += 1;
       map.set(id, t);
     }
-    return [...map.values()];
-  }, [list.data, me.userId]);
-  const person = useQuery({
-    queryKey: ["profile-name", active],
-    enabled: !!active && !threads.some((t) => t.id === active),
-    queryFn: async () => (await db.from("profiles").select("full_name").eq("id", active).maybeSingle()).data as Row | null,
-  });
+    const all = [...map.values()];
+    const q = threadSearch.trim().toLowerCase();
+    return q ? all.filter((t) => t.name.toLowerCase().includes(q) || String(t.last.body).toLowerCase().includes(q)) : all;
+  }, [list.data, me.userId, dir.data, threadSearch]);
+  const recipients = useMemo(
+    () => (dir.data?.list ?? []).filter((p) => p.id !== me.userId),
+    [dir.data, me.userId],
+  );
   const conversation = (list.data ?? []).filter((x) => x.sender_id === active || x.recipient_id === active).reverse();
-  const activeName = threads.find((t) => t.id === active)?.name ?? person.data?.full_name ?? "";
+  const activeName = dir.data?.map.get(active) ?? threads.find((t) => t.id === active)?.name ?? "";
   const unreadHere = conversation.some((x) => x.recipient_id === me.userId && !x.read_at);
 
   useEffect(() => {
@@ -593,21 +819,47 @@ export function MessagesPage() {
       {picking && (
         <Panel className="mb-4" title="Who do you want to message?">
           <div className="max-w-md">
-            <RelationSelect
-              relation={{ ...REL.person, filter: (q) => q.neq("id", me.userId).eq("is_active", true) }}
-              value=""
-              values={{}}
-              placeholder="Choose a person…"
-              onChange={(id) => {
-                if (id) setActive(id);
-                setPicking(false);
-              }}
-            />
+            <Popover open={picking} onOpenChange={setPicking}>
+              <PopoverTrigger asChild>
+                <Button type="button" variant="outline" role="combobox" className="w-full justify-between font-normal">
+                  <span className="text-muted-foreground">Choose a person…</span>
+                  <ChevronsUpDown className="opacity-50" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent className="w-(--radix-popover-trigger-width) min-w-64 p-0" align="start">
+                <Command>
+                  <CommandInput placeholder="Search people…" />
+                  <CommandList>
+                    <CommandEmpty>{dir.isLoading ? "Loading directory…" : "No other active users found."}</CommandEmpty>
+                    <CommandGroup>
+                      {recipients.map((p) => (
+                        <CommandItem
+                          key={p.id}
+                          value={`${p.full_name} ${p.id}`}
+                          onSelect={() => {
+                            setActive(p.id);
+                            setPicking(false);
+                          }}
+                        >
+                          <span className="truncate">{p.full_name}</span>
+                        </CommandItem>
+                      ))}
+                    </CommandGroup>
+                  </CommandList>
+                </Command>
+              </PopoverContent>
+            </Popover>
           </div>
         </Panel>
       )}
       <div className="surface grid min-h-[28rem] overflow-hidden md:grid-cols-[18rem_minmax(0,1fr)]">
         <aside className={cn("border-b md:border-b-0 md:border-r", active && "hidden md:block")}>
+          <div className="border-b p-2.5">
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
+              <Input aria-label="Search conversations" className="h-9 pl-8" placeholder="Search conversations…" value={threadSearch} onChange={(e) => setThreadSearch(e.target.value)} />
+            </div>
+          </div>
           {list.isLoading ? <div className="p-4"><ListSkeleton /></div> : threads.length === 0 ? (
             <EmptyState title="No conversations yet" text="Start one with the New message button." />
           ) : (
@@ -743,7 +995,7 @@ export function SettingsPage() {
   const me = useMe();
   const refreshMe = useRefreshMe();
   const [theme, setThemeState] = useState<Theme>("light");
-  const [pw, setPw] = useState({ current: "", next: "" });
+  const [pw, setPw] = useState({ current: "", next: "", confirm: "" });
   const [busy, setBusy] = useState("");
   const [inst, setInst] = useState({ ...me.institution, code: me.institution.code ?? "", address: me.institution.address ?? "", contact_email: me.institution.contact_email ?? "" });
   useEffect(() => setThemeState(getTheme()), []);
@@ -751,18 +1003,31 @@ export function SettingsPage() {
   async function changePassword(e: FormEvent) {
     e.preventDefault();
     if (pw.next.length < 8) return void toast.error("Choose a new password with at least 8 characters.");
+    if (pw.next !== pw.confirm) return void toast.error("The new passwords don't match.");
     setBusy("pw");
-    const { error } = await supabase.auth.updateUser({ password: pw.next, current_password: pw.current } as Parameters<typeof supabase.auth.updateUser>[0]);
-    setBusy("");
-    if (error) return void toast.error(/current|invalid/i.test(error.message) ? "Your current password isn't right." : error.message);
-    setPw({ current: "", next: "" });
-    toast.success("Password changed.");
+    try {
+      const check = await supabase.auth.signInWithPassword({ email: me.email, password: pw.current });
+      if (check.error) {
+        toast.error("Your current password isn't right.");
+        return;
+      }
+      const { error } = await supabase.auth.updateUser({ password: pw.next });
+      if (error) {
+        toast.error(error.message);
+        return;
+      }
+      setPw({ current: "", next: "", confirm: "" });
+      toast.success("Password changed.");
+    } finally {
+      setBusy("");
+    }
   }
 
   async function saveInstitution(e: FormEvent) {
     e.preventDefault();
     const threshold = Number(inst.attendance_threshold);
     if (!inst.name.trim()) return void toast.error("The institution needs a name.");
+    if (!inst.academic_year.trim()) return void toast.error("Please enter the academic year.");
     if (!Number.isInteger(threshold) || threshold < 0 || threshold > 100) return void toast.error("Required attendance must be between 0 and 100.");
     setBusy("inst");
     const { error } = await db.from("institutions").update({
@@ -818,6 +1083,7 @@ export function SettingsPage() {
           <form onSubmit={changePassword} className="max-w-sm space-y-3">
             <div className="space-y-1.5"><Label htmlFor="pw-current">Current password</Label><Input id="pw-current" type="password" required autoComplete="current-password" value={pw.current} onChange={(e) => setPw({ ...pw, current: e.target.value })} /></div>
             <div className="space-y-1.5"><Label htmlFor="pw-next">New password</Label><Input id="pw-next" type="password" required minLength={8} autoComplete="new-password" value={pw.next} onChange={(e) => setPw({ ...pw, next: e.target.value })} /></div>
+            <div className="space-y-1.5"><Label htmlFor="pw-confirm">Confirm new password</Label><Input id="pw-confirm" type="password" required minLength={8} autoComplete="new-password" value={pw.confirm} onChange={(e) => setPw({ ...pw, confirm: e.target.value })} /></div>
             <Button type="submit" disabled={busy === "pw"}>{busy === "pw" && <Loader2 className="animate-spin" />} Update password</Button>
           </form>
         </Panel>

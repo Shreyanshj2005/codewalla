@@ -13,7 +13,7 @@ function ExaminationsPage() {
   if (me.role !== "admin") return <ExamsList title="Examinations" />;
   return <TabsPage title="Examinations & Results" tabs={[
     { key: "schedule", label: "Examinations", render: () => <ExamsList /> },
-    { key: "results", label: "Results", render: () => <MarksPage /> },
+    { key: "results", label: "Results", render: () => <MarksPage embedded /> },
   ]} />;
 }
 

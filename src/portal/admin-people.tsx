@@ -1,19 +1,17 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
 import { Eye, KeyRound, Loader2, UserCheck, UserX } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/common";
-import { CrudPage, FieldInput, missingField, type CrudConfig, type Field } from "@/components/crud/CrudPage";
+import { CrudPage, type CrudConfig, type Field, type FilterDef } from "@/components/crud/CrudPage";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { createUser, setUserPassword } from "@/lib/admin-users.functions";
-import { classLabel, db, fmtDate, friendlyError, type Row } from "@/lib/db";
-import { PORTAL_LABEL } from "@/lib/nav";
+import { classLabel, db, fmtDate, type Row } from "@/lib/db";
 import { useMe } from "@/lib/session";
 import { PLACEMENT_FIELDS, REL } from "./configs";
 
@@ -42,6 +40,29 @@ export function PeoplePage({ kind }: { kind: "students" | "faculty" }) {
     : [...ACCOUNT_FIELDS, { name: "employee_no", label: "Employee number", required: true },
        { name: "department_id", label: "Department", type: "relation", relation: REL.department }, { name: "designation", label: "Designation" }];
 
+  const depts = useQuery({
+    queryKey: ["filter-departments"],
+    staleTime: 60_000,
+    queryFn: async () => ((await db.from("departments").select("id, name").order("name")).data ?? []) as Row[],
+  });
+  const courses = useQuery({
+    queryKey: ["filter-courses"],
+    enabled: student,
+    staleTime: 60_000,
+    queryFn: async () => ((await db.from("courses").select("id, name, code").order("name")).data ?? []) as Row[],
+  });
+  const filters: FilterDef[] = [
+    ...(depts.data?.length ? [{ key: "department_id", label: "Department", options: depts.data.map((d) => ({ value: d.id as string, label: d.name as string })), apply: (q: any, v: string) => q.eq("department_id", v) }] : []),
+    ...(student && courses.data?.length ? [{ key: "course_id", label: "Course", options: courses.data.map((c) => ({ value: c.id as string, label: `${c.name} (${c.code})` })), apply: (q: any, v: string) => q.eq("course_id", v) }] : []),
+    {
+      key: "status", label: "Status",
+      options: student
+        ? [{ value: "active", label: "Active" }, { value: "inactive", label: "Inactive" }, { value: "graduated", label: "Graduated" }]
+        : [{ value: "active", label: "Active" }, { value: "inactive", label: "Inactive" }],
+      apply: (q: any, v: string) => q.eq("status", v),
+    },
+  ];
+
   const config: CrudConfig = {
     id: kind,
     title: student ? "Student Management" : "Faculty Management",
@@ -50,6 +71,7 @@ export function PeoplePage({ kind }: { kind: "students" | "faculty" }) {
     orderBy: { column: "full_name", ascending: true },
     searchColumns: ["full_name", "email", student ? "enrollment_no" : "employee_no"],
     searchPlaceholder: student ? "Search name or enrollment number…" : "Search name or employee number…",
+    filters,
     columns: [
       { label: student ? "Student" : "Faculty member", value: (r) => r.full_name, sort: "full_name", render: (r) => (
         <button type="button" onClick={() => setDetail(r)} className="text-left hover:text-primary"><p className="font-medium">{r.full_name}</p><p className="text-xs text-muted-foreground">{r.email}</p></button>
@@ -138,26 +160,59 @@ export function FacultyPage() { return <PeoplePage kind="faculty" />; }
 /** Every account and its protected role. Roles are chosen when creating an account, not in editable profile data. */
 export function UsersPage() {
   const me = useMe();
+  const create = useServerFn(createUser);
+  const resetPassword = useServerFn(setUserPassword);
+  const [reset, setReset] = useState<Row | null>(null);
+  const [password, setPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+
   const config: CrudConfig = {
-    id: "users", title: "Users & Roles", description: "View every account, create another administrator and deactivate access.", table: "profiles", view: "v_users", noun: "Administrator",
+    id: "users", title: "Users & Roles", description: "View every account, create another administrator, reset passwords and deactivate access.", table: "profiles", view: "v_users", noun: "Administrator",
     select: "*", orderBy: { column: "full_name", ascending: true }, searchColumns: ["full_name", "email"],
+    filters: [
+      { key: "role", label: "Role", options: [{ value: "admin", label: "Admin" }, { value: "teacher", label: "Teacher" }, { value: "student", label: "Student" }], apply: (q, v) => q.contains("roles", [v]) },
+      { key: "is_active", label: "Status", options: [{ value: "true", label: "Active" }, { value: "false", label: "Inactive" }], apply: (q, v) => q.eq("is_active", v === "true") },
+    ],
     columns: [
       { label: "Name", value: (r) => r.full_name, sort: "full_name", render: (r) => <span className="font-medium">{r.full_name}</span> },
       { label: "Email", value: (r) => r.email },
       { label: "Role", value: (r) => (r.roles ?? []).join(", "), render: (r) => <span className="capitalize">{(r.roles ?? []).join(", ") || "—"}</span> },
       { label: "Status", value: (r) => r.is_active ? "active" : "inactive", render: (r) => <StatusBadge status={r.is_active ? "active" : "inactive"} /> },
     ],
+    fields: ACCOUNT_FIELDS,
+    canCreate: true,
+    onCreate: async (p) => {
+      const r = await create({ data: { ...p, role: "admin" } });
+      if (!r.ok) throw new Error(r.error);
+    },
     rowActions: [
+      { label: "Set new password", icon: KeyRound, run: (r) => { setPassword(""); setReset(r); } },
       { label: "Deactivate", icon: UserX, show: (r) => r.is_active && r.id !== me.userId, success: "Account deactivated.", run: async (r) => { const { error } = await db.from("profiles").update({ is_active: false }).eq("id", r.id); if (error) throw error; } },
       { label: "Reactivate", icon: UserCheck, show: (r) => !r.is_active, success: "Account reactivated.", run: async (r) => { const { error } = await db.from("profiles").update({ is_active: true }).eq("id", r.id); if (error) throw error; } },
     ],
   };
-  const create = useServerFn(createUser);
-  config.fields = ACCOUNT_FIELDS;
-  config.canCreate = true;
-  config.onCreate = async (p) => {
-    const r = await create({ data: { ...p, role: "admin" } });
-    if (!r.ok) throw new Error(r.error);
-  };
-  return <CrudPage config={config} />;
+  return (
+    <>
+      <CrudPage config={config} />
+      <Dialog open={!!reset} onOpenChange={(o) => !o && setReset(null)}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Set a new password</DialogTitle><DialogDescription>For {reset?.full_name}. Give it to them privately; they can change it in Settings.</DialogDescription></DialogHeader>
+          <form className="space-y-4" onSubmit={async (e: FormEvent) => {
+            e.preventDefault();
+            if (!reset || password.length < 8) return void toast.error("At least 8 characters are needed.");
+            setBusy(true);
+            try {
+              const r = await resetPassword({ data: { user_id: reset.id, password } });
+              if (!r.ok) toast.error(r.error);
+              else { toast.success("Password changed."); setReset(null); }
+            } catch { toast.error("The password couldn't be changed."); }
+            finally { setBusy(false); }
+          }}>
+            <div className="space-y-1.5"><Label htmlFor="reset-admin-password">New password</Label><Input id="reset-admin-password" type="password" minLength={8} required value={password} onChange={(e) => setPassword(e.target.value)} /></div>
+            <DialogFooter><Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" />} Save password</Button></DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
 }
