@@ -139,12 +139,12 @@ export function FacultyPage() { return <PeoplePage kind="faculty" />; }
 export function UsersPage() {
   const me = useMe();
   const config: CrudConfig = {
-    id: "users", title: "Users & Roles", description: "View every account, create another administrator and deactivate access.", table: "profiles", noun: "Administrator",
-    select: "*, user_roles!user_roles_user_id_fkey(role)", orderBy: { column: "full_name", ascending: true }, searchColumns: ["full_name", "email"],
+    id: "users", title: "Users & Roles", description: "View every account, create another administrator and deactivate access.", table: "profiles", view: "v_users", noun: "Administrator",
+    select: "*", orderBy: { column: "full_name", ascending: true }, searchColumns: ["full_name", "email"],
     columns: [
       { label: "Name", value: (r) => r.full_name, sort: "full_name", render: (r) => <span className="font-medium">{r.full_name}</span> },
       { label: "Email", value: (r) => r.email },
-      { label: "Role", value: (r) => (r.user_roles ?? []).map((x: Row) => x.role).join(", "), render: (r) => <span className="capitalize">{(r.user_roles ?? []).map((x: Row) => x.role).join(", ") || "—"}</span> },
+      { label: "Role", value: (r) => (r.roles ?? []).join(", "), render: (r) => <span className="capitalize">{(r.roles ?? []).join(", ") || "—"}</span> },
       { label: "Status", value: (r) => r.is_active ? "active" : "inactive", render: (r) => <StatusBadge status={r.is_active ? "active" : "inactive"} /> },
     ],
     rowActions: [
