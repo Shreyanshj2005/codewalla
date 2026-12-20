@@ -1,0 +1,34 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1797785845927,
+      "tag": "0000_codingwalla_core_schema",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797786044862,
+      "tag": "0001_codingwalla_reporting",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797786196493,
+      "tag": "0002_codingwalla_student_performance",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797787138272,
+      "tag": "0003_codingwalla_access_integrity",
+      "breakpoints": true
+    }
+  ]
+}
